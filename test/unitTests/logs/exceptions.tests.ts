@@ -5,7 +5,20 @@ import sinon from "sinon";
 import { logs } from "@opentelemetry/api-logs";
 import { LoggerProvider } from "@opentelemetry/sdk-logs";
 
-import { AutoCollectExceptions } from "../../../src/logs/exceptions";
+import { AutoCollectExceptions, parseStack } from "../../../src/logs/exceptions";
+
+describe("Stack parsing", () => {
+    it("discards a frame that cannot fit in the telemetry size budget", () => {
+        const path = `/${"generated/".repeat(2000)}app.js`;
+        const frames = parseStack(`    at large (${path}:10:2)\n    at finish (app.js:20:4)`);
+
+        assert.deepStrictEqual(
+            frames.map(({ method, level }) => [method, level]),
+            [["finish", 0]]
+        );
+        assert.deepStrictEqual(parseStack(`    at large (${path}:10:2)`), []);
+    });
+});
 
 describe("AutoCollection/Exceptions", () => {
     let sandbox: sinon.SinonSandbox;
