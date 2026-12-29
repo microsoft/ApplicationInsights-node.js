@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license. See LICENSE file in the project root for details.
 import { logs } from "@opentelemetry/api-logs";
-import { Util } from "../shared/util";
 import { LogApi } from "../shim/logsApi";
 import { LoggerProvider } from "@opentelemetry/sdk-logs";
 
@@ -150,9 +149,64 @@ export class AutoCollectExceptions {
 }
 
 
-// regex to match stack frames from ie/chrome/ff
-// methodName=$2, fileName=$4, lineNo=$5, column=$6
-const stackFramesRegex = /^(\s+at)?(.*?)(\@|\s\(|\s)([^\(\n]+):(\d+):(\d+)(\)?)$/;
+const v8FramePrefix = /^\s+at/;
+const stackFrameSeparator = /[@\s]/;
+const exceptionParsedStackThreshold = 32 * 1024;
+type StackFrameLocation = { method: string; fileName: string; line: number };
+
+function isDigit(code: number): boolean {
+    return code >= 48 && code <= 57;
+}
+
+function findNumberSeparator(frame: string, end: number): number {
+    let start = end;
+    while (start > 0 && isDigit(frame.charCodeAt(start - 1))) {
+        start--;
+    }
+    return start < end && frame[start - 1] === ":" ? start - 1 : -1;
+}
+
+function parseStackFrame(frame: string): StackFrameLocation | undefined {
+    // Read the two numeric fields from the end without retrying earlier separators.
+    const end = frame.endsWith(")") ? frame.length - 1 : frame.length;
+    const column = findNumberSeparator(frame, end);
+    if (column < 0) {
+        return;
+    }
+    const line = findNumberSeparator(frame, column);
+    if (line < 0) {
+        return;
+    }
+
+    const methodStart = v8FramePrefix.exec(frame)?.[0].length ?? 0;
+    if (methodStart >= line) {
+        return;
+    }
+
+    const beforeLocation = frame.substring(methodStart, line);
+    const paren = beforeLocation.lastIndexOf("(");
+    let fileStart = paren + 1;
+    let separator: number;
+    if (paren > 0 && beforeLocation[paren - 1].trim() === "") {
+        separator = paren - 1;
+    } else {
+        const offset = beforeLocation.substring(fileStart).search(stackFrameSeparator);
+        if (offset === -1) {
+            return;
+        }
+        separator = fileStart + offset;
+        fileStart = separator + 1;
+    }
+
+    if (fileStart >= beforeLocation.length) {
+        return;
+    }
+    return {
+        method: beforeLocation.substring(0, separator),
+        fileName: beforeLocation.substring(fileStart),
+        line: parseInt(frame.substring(line + 1, column), 10),
+    };
+}
 
 export class _StackFrame {
     public sizeInBytes = 0;
@@ -164,15 +218,13 @@ export class _StackFrame {
 
     private _baseSize = 58; //'{"method":"","level":,"assembly":"","fileName":"","line":}'.length
 
-    constructor(frame: string, level: number) {
+    constructor(frame: string, level: number, location = parseStackFrame(frame)) {
         this.level = level;
-        this.method = "<no_method>";
-        this.assembly = Util.getInstance().trim(frame);
-        const matches = frame.match(stackFramesRegex);
-        if (matches && matches.length >= 5) {
-            this.method = Util.getInstance().trim(matches[2]) || this.method;
-            this.fileName = Util.getInstance().trim(matches[4]) || "<no_filename>";
-            this.line = parseInt(matches[5]) || 0;
+        this.method = location?.method.trim() || "<no_method>";
+        this.assembly = frame.trim();
+        if (location) {
+            this.fileName = location.fileName.trim() || "<no_filename>";
+            this.line = location.line || 0;
         }
 
         this.sizeInBytes += this.method.length;
@@ -191,21 +243,23 @@ export function parseStack(stack: any): _StackFrame[] {
     if (typeof stack === "string") {
         const frames = stack.split("\n");
         parsedStack = [];
-        let level = 0;
-
         let totalSizeInBytes = 0;
-        for (let i = 0; i <= frames.length; i++) {
-            const frame = frames[i];
-            if (stackFramesRegex.test(frame)) {
-                const parsedFrame = new _StackFrame(frames[i], level++);
-                totalSizeInBytes += parsedFrame.sizeInBytes;
-                parsedStack.push(parsedFrame);
+        for (const frame of frames) {
+            const location = parseStackFrame(frame);
+            if (!location) {
+                continue;
             }
+            const parsedFrame = new _StackFrame(frame, parsedStack.length, location);
+            // A frame larger than the entire telemetry budget cannot be retained.
+            if (parsedFrame.sizeInBytes > exceptionParsedStackThreshold) {
+                continue;
+            }
+            totalSizeInBytes += parsedFrame.sizeInBytes;
+            parsedStack.push(parsedFrame);
         }
 
         // DP Constraint - exception parsed stack must be < 32KB
         // remove frames from the middle to meet the threshold
-        const exceptionParsedStackThreshold = 32 * 1024;
         if (totalSizeInBytes > exceptionParsedStackThreshold) {
             let left = 0;
             let right = parsedStack.length - 1;

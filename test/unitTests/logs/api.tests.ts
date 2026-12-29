@@ -175,6 +175,42 @@ describe("logs/API", () => {
             assert.equal(logs[0].attributes["_MS.baseType"], "ExceptionData");
         });
 
+        it("preserves long stack frames and the original exception message", () => {
+            const testLogger = new TestLogger();
+            const logApi = new LogApi(testLogger);
+            const message = "x".repeat(4096);
+            const exception = new Error(message);
+            const longPath = `file:///app/${"generated/".repeat(300)}app.js`;
+            const windowsPath = "C:\\Program Files\\app\\main.js";
+            exception.stack = [
+                `Error: ${message}`,
+                `    at async start (${longPath}:10:2)`,
+                "async finish(result)@https://example.test:8443/app.js:20:4",
+                `    at ${windowsPath}:30:6`,
+            ].join("\n");
+
+            logApi.trackException({ exception });
+
+            assert.strictEqual(testLogger.logsEmited.length, 1);
+            const [details] = (testLogger.logsEmited[0].body as TelemetryExceptionData).exceptions;
+            assert.strictEqual(details.message, message);
+            assert.strictEqual(details.hasFullStack, true);
+            assert.strictEqual(details.parsedStack.length, 3);
+            assert.deepStrictEqual(
+                details.parsedStack.map(({ level, method, fileName, line }) => [
+                    level,
+                    method,
+                    fileName,
+                    line,
+                ]),
+                [
+                    [0, "async start", longPath, 10],
+                    [1, "async finish(result)", "https://example.test:8443/app.js", 20],
+                    [2, "<no_method>", windowsPath, 30],
+                ]
+            );
+        });
+
         it("trackEvent", () => {
             let testLogger = new TestLogger();
             let logApi = new LogApi(testLogger);

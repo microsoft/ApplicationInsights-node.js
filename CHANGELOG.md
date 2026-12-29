@@ -1,6 +1,9 @@
 # Release History
 
 ## Unreleased
+
+- Parse exception stacks in linear time while preserving the existing telemetry size limit.
+
 ### 3.17.1 (2026-11-05)
 
 #### Other Changes
